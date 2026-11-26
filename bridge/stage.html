@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex,nofollow">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>수정용 미러 · 제안 보기</title>
+<style>
+  body { margin: 0; height: 100vh; display: grid; place-items: center; color: #6b7280; background: #fff;
+         font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+</style>
+<script src="config.js"></script>
+</head>
+<body>
+<p id="vm-stage-msg">제안을 불러오는 중입니다.</p>
+<script>
+/* Stage: draws a proposal's HTML on the mirror's own origin.
+ * The review app opens a fresh frame on __mirror/stage.html?n=<random>, waits
+ * for {hello, stage:true, ready:true} and sends {vm:1, type:"stage", path,
+ * html, replace} once. Only this first document takes a stage message; the
+ * written document's bridge never does. Nothing is stored here.
+ * See docs/CONTRACT.md section 5. */
+(function () {
+  'use strict';
+  var msg = document.getElementById('vm-stage-msg');
+  if (window.parent === window) { msg.textContent = '이 쪽은 수정용 미러 화면 안에서만 쓰입니다.'; return; }
+
+  // Apps Script web app frames are served from
+  // https://n-<hash>-<k>lu-script.googleusercontent.com where k can change with
+  // the order of signed-in accounts. A listed origin of that form allows every
+  // k from 0 to 9 (CONTRACT 11.5, GAS-02). Same function as in bridge.js.
+  function expandParents(list) {
+    var out = [];
+    var re = /^(https:\/\/n-[a-z0-9]+-)\d+(lu-script\.googleusercontent\.com)$/;
+    if (!list || typeof list.length !== 'number') return out;
+    for (var i = 0; i < list.length; i++) {
+      var o = list[i];
+      if (typeof o !== 'string' || !o) continue;
+      if (out.indexOf(o) < 0) out.push(o);
+      var m = re.exec(o);
+      if (!m) continue;
+      for (var k = 0; k < 10; k++) {
+        var v = m[1] + k + m[2];
+        if (out.indexOf(v) < 0) out.push(v);
+      }
+    }
+    return out;
+  }
+
+  var CFG = window.__VM_CFG || {};
+  var PARENTS = expandParents(CFG.parents);
+  if (!PARENTS.length) { msg.textContent = '사본 설정(config.js)이 없어 제안을 그릴 수 없습니다.'; return; }
+  var ROOT = new URL('..', location.href).href;
+  var taken = false;
+
+  function allowed(origin) { return PARENTS.indexOf(origin) >= 0; }
+
+  function post(m, origin) {
+    m.vm = 1;
+    var list;
+    if (origin) list = [origin];
+    else {
+      var anc = location.ancestorOrigins;
+      if (anc && anc.length && anc[0] && anc[0] !== 'null') list = allowed(anc[0]) ? [anc[0]] : [];
+      else list = PARENTS;
+    }
+    for (var i = 0; i < list.length; i++) {
+      try { window.parent.postMessage(m, list[i]); } catch (e) { /* parent gone */ }
+    }
+  }
+
+  function abs(sitePath) {
+    return new URL(String(sitePath).replace(/^\/+/, ''), ROOT).href;
+  }
+
+  function toBlob(res) {
+    if (typeof res.text === 'string') return new Blob([res.text], { type: res.type || 'text/plain' });
+    var bin = atob(String(res.b64 || ''));
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: res.type || 'application/octet-stream' });
+  }
+
+  function keyOf(value, base) {
+    var u;
+    try { u = new URL(value, base); } catch (e) { return null; }
+    u.hash = '';
+    return u;
+  }
+
+  function lookup(map, value, base) {
+    var u = keyOf(value, base);
+    if (!u) return null;
+    return map[u.href] || map[u.origin + u.pathname] || null;
+  }
+
+  function skipRef(ref) {
+    return /^(data|blob|javascript|mailto|tel|about):/i.test(ref) || ref.charAt(0) === '#';
+  }
+
+  // Rewrites url() and @import inside CSS. resolveAll: also make every other
+  // relative reference absolute (needed when the CSS itself becomes a Blob,
+  // whose own URL cannot serve as a base).
+  function rewriteCss(text, baseUrl, map, resolveAll, need) {
+    function target(ref) {
+      ref = String(ref).trim();
+      if (!ref || skipRef(ref)) return null;
+      if (need) need(ref, baseUrl);
+      var hit = lookup(map, ref, baseUrl);
+      if (hit) return hit;
+      if (!resolveAll) return null;
+      var u = keyOf(ref, baseUrl);
+      if (!u) return null;
+      try { return new URL(ref, baseUrl).href; } catch (e) { return null; }
+    }
+    var out = String(text).replace(/url\(\s*(['"]?)([^'")]*)\1\s*\)/gi, function (all, q, ref) {
+      var t = target(ref);
+      return t ? 'url("' + t + '")' : all;
+    });
+    out = out.replace(/@import\s+(['"])([^'"]+)\1/gi, function (all, q, ref) {
+      var t = target(ref);
+      return t ? '@import url("' + t + '")' : all;
+    });
+    return out;
+  }
+
+  function rewriteSrcset(v, pageUrl, map) {
+    var changed = false;
+    var out = String(v).split(',').map(function (part) {
+      var bits = part.trim().split(/\s+/);
+      var hit = bits[0] && lookup(map, bits[0], pageUrl);
+      if (hit) { bits[0] = hit; changed = true; }
+      return bits.join(' ');
+    }).join(', ');
+    return changed ? out : null;
+  }
+
+  function rewriteDoc(doc, pageUrl, map) {
+    var nodes = doc.querySelectorAll('[src], link[href], [poster], [srcset], [imagesrcset], [style]');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      ['src', 'poster'].concat(el.tagName === 'LINK' ? ['href'] : []).forEach(function (name) {
+        var v = el.getAttribute(name);
+        if (!v || skipRef(v)) return;
+        var hit = lookup(map, v, pageUrl);
+        if (hit) el.setAttribute(name, hit);
+      });
+      ['srcset', 'imagesrcset'].forEach(function (name) {
+        var v = el.getAttribute(name);
+        if (!v) return;
+        var out = rewriteSrcset(v, pageUrl, map);
+        if (out) el.setAttribute(name, out);
+      });
+      var st = el.getAttribute('style');
+      if (st && /url\(/i.test(st)) {
+        var next = rewriteCss(st, pageUrl, map, false);
+        if (next !== st) el.setAttribute('style', next);
+      }
+    }
+    var styles = doc.querySelectorAll('style');
+    for (var s = 0; s < styles.length; s++) {
+      var css = styles[s].textContent;
+      var re = rewriteCss(css, pageUrl, map, false);
+      if (re !== css) styles[s].textContent = re;
+    }
+  }
+
+  function buildMap(rep) {
+    var map = {};
+    var keys = Object.keys(rep).slice(0, 400);
+    var cssByUrl = {};
+    keys.forEach(function (p) {
+      var r = rep[p];
+      if (!r || typeof r !== 'object') return;
+      if (/css/i.test(r.type || '') && typeof r.text === 'string') { cssByUrl[abs(p)] = r; return; }
+      map[abs(p)] = URL.createObjectURL(toBlob(r));
+    });
+    // CSS may @import or url() another replaced CSS: build those first.
+    var busy = {};
+    function makeCss(url) {
+      if (map[url] || busy[url]) return;
+      busy[url] = 1;
+      var text = rewriteCss(cssByUrl[url].text, url, map, true, function (ref, base) {
+        var u = keyOf(ref, base);
+        if (!u) return;
+        var k = cssByUrl[u.href] ? u.href : (cssByUrl[u.origin + u.pathname] ? u.origin + u.pathname : null);
+        if (k && !map[k]) makeCss(k);
+      });
+      map[url] = URL.createObjectURL(new Blob([text], { type: 'text/css' }));
+    }
+    Object.keys(cssByUrl).forEach(makeCss);
+    return map;
+  }
+
+  // CONTRACT 11.3 stripBeacon rule, character for character the same as core,
+  // sync/crawl.py, kit hp_common.py and tools/overlay_server.py
+  // (tests/fixtures/strip_cases.json):
+  //  1. drop every vmirror:begin ... nearest vmirror:end comment block;
+  //  2. drop each script element block whose opening tag names
+  //     static.cloudflareinsights.com or whose body holds
+  //     /cdn-cgi/challenge-platform/, with the spaces and tabs right before
+  //     it, the spaces and tabs right after it and one line break after those;
+  //  3. blank data-cfemail values and email-protection link keys.
+  function stripBeacon(html) {
+    var s = String(html == null ? '' : html).replace(/<!--vmirror:begin-->[\s\S]*?<!--vmirror:end-->/g, '');
+    var re = /<script\b[^>]*>[\s\S]*?<\/script\s*>/gi;
+    var out = '';
+    var pos = 0;
+    var m;
+    while ((m = re.exec(s)) !== null) {
+      var block = m[0];
+      var open = /^<script\b[^>]*>/i.exec(block)[0];
+      if (open.toLowerCase().indexOf('static.cloudflareinsights.com') < 0 &&
+          block.indexOf('/cdn-cgi/challenge-platform/') < 0) continue;
+      var a = m.index;
+      var b = m.index + block.length;
+      while (a > pos && (s.charAt(a - 1) === ' ' || s.charAt(a - 1) === '\t')) a--;
+      while (b < s.length && (s.charAt(b) === ' ' || s.charAt(b) === '\t')) b++;
+      if (s.substr(b, 2) === '\r\n') b += 2;
+      else if (s.charAt(b) === '\n') b += 1;
+      out += s.slice(pos, a);
+      pos = b;
+    }
+    out += s.slice(pos);
+    return out
+      .replace(/data-cfemail="[0-9a-fA-F]*"/g, 'data-cfemail=""')
+      .replace(/\/cdn-cgi\/l\/email-protection#[0-9a-fA-F]+/g, '/cdn-cgi/l/email-protection');
+  }
+
+  function render(d) {
+    var path = String(d.path || '/');
+    if (path.charAt(0) !== '/' || path.indexOf('..') >= 0 || path.indexOf('//') >= 0 ||
+        path.indexOf('/__mirror') === 0 || /[\\?#]/.test(path)) throw new Error('bad path');
+    if (typeof d.html !== 'string' || !d.html) throw new Error('no html');
+    var pageUrl = abs(path);
+    var doc = new DOMParser().parseFromString(stripBeacon(d.html), 'text/html');
+    var map = buildMap(d.replace && typeof d.replace === 'object' ? d.replace : {});
+    rewriteDoc(doc, pageUrl, map);
+    var head = doc.head || doc.documentElement.insertBefore(doc.createElement('head'), doc.documentElement.firstChild);
+    var robots = doc.createElement('meta');
+    robots.setAttribute('name', 'robots');
+    robots.setAttribute('content', 'noindex,nofollow');
+    var cfg = doc.createElement('script');
+    cfg.setAttribute('src', ROOT + '__mirror/config.js');
+    var loader = doc.createElement('script');
+    loader.setAttribute('src', ROOT + '__mirror/bridge.js');
+    loader.setAttribute('data-vmirror', '1');
+    loader.setAttribute('data-stage', '1');
+    head.insertBefore(loader, head.firstChild);
+    head.insertBefore(cfg, loader);
+    head.insertBefore(robots, cfg);
+    var html = '<!doctype html>' + doc.documentElement.outerHTML;
+    window.__VM_STAGE = { path: path, map: map };
+    history.replaceState(null, '', pageUrl);
+    document.open();
+    document.write(html);
+    document.close();
+  }
+
+  window.addEventListener('message', function (ev) {
+    if (taken) return;
+    if (ev.source !== window.parent || !allowed(ev.origin)) return;
+    var d = ev.data;
+    if (!d || d.vm !== 1 || d.type !== 'stage') return;
+    taken = true;
+    try {
+      render(d);
+    } catch (err) {
+      msg.textContent = '제안을 그리지 못했습니다.';
+      post({ type: 'staged', ok: false, path: String(d.path || '').slice(0, 200), error: String(err && err.message || err).slice(0, 300) }, ev.origin);
+    }
+  });
+
+  post({ type: 'hello', stage: true, ready: true, path: '/__mirror/stage.html', lang: '', title: '', href: String(location.href).slice(0, 400) });
+})();
+</script>
+</body>
+</html>

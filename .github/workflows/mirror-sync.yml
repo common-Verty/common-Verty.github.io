@@ -1,0 +1,126 @@
+# Sample workflow: keeps a static copy of https://www.verty.co.kr on GitHub Pages.
+#
+# Copy this file to  .github/workflows/mirror-sync.yml  in the DEDICATED mirror repository
+# (see sync/README.md). The repository also needs  sync/crawl.py  and  bridge/bridge.js,
+# bridge/stage.html  (same layout as this repository).
+#
+# The site content is never committed. Each run downloads the public site, and only when
+# something changed it uploads the copy as a Pages artifact and deploys it.
+#
+# Settings needed once:
+#   Settings > Pages > Source = "GitHub Actions"
+#   Settings > Secrets and variables > Actions > Variables:
+#     MIRROR_PARENTS   origin(s) of the review app screen, comma separated, no localhost
+#     MIRROR_APP_URL   address of the review app screen
+#   Settings > Pages > Custom domain = the copy's own sub-domain (a project page under
+#   <owner>.github.io shares its origin with every other Pages site of that owner)
+#
+# Proposal-only second address (docs/CONTRACT.md 11.5, sync/README.md): a second repository
+# with this same file and its own custom domain. To avoid extra requests to the public site,
+# add to its crawl step:  --source https://<first copy host> --site-origin https://www.verty.co.kr
+name: mirror-sync
+
+on:
+  schedule:
+    # Every 5 minutes is the shortest GitHub allows; runs are often delayed by a few minutes.
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
+  repository_dispatch:
+    # The review app can call this right after it sees a change on the public site
+    # (POST /repos/<owner>/<repo>/dispatches  {"event_type":"mirror-sync"}).
+    types: [mirror-sync]
+
+permissions:
+  contents: write   # only for the monthly keep-alive commit below
+  pages: write
+  id-token: write
+
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The previous copy lets crawl.py skip files whose ETag did not change and tell
+      # whether anything changed at all.
+      - name: Restore previous copy
+        id: prev
+        uses: actions/cache/restore@v4
+        with:
+          path: build/prev
+          key: mirror-prev-${{ github.run_id }}
+          restore-keys: |
+            mirror-prev-
+
+      - name: Copy from the public site
+        id: crawl
+        env:
+          MIRROR_PARENTS: ${{ vars.MIRROR_PARENTS }}
+          MIRROR_APP_URL: ${{ vars.MIRROR_APP_URL }}
+        run: |
+          python3 -I -B sync/crawl.py \
+            --out build/site \
+            --prev build/prev \
+            --parents "$MIRROR_PARENTS" \
+            --app-url "$MIRROR_APP_URL" \
+            --github-output "$GITHUB_OUTPUT"
+
+      # Everything below runs only when the content fingerprint changed.
+      - name: Set up Pages
+        if: steps.crawl.outputs.changed == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload copy
+        if: steps.crawl.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/site
+
+      - name: Deploy
+        id: deploy
+        if: steps.crawl.outputs.changed == 'true'
+        uses: actions/deploy-pages@v4
+
+      # Save the new copy as the next "previous copy" (a cache entry cannot be overwritten,
+      # so the key is new every time; old entries are evicted by GitHub).
+      - name: Keep this copy for the next run
+        if: steps.crawl.outputs.changed == 'true'
+        run: |
+          rm -rf build/prev
+          mkdir -p build/prev
+          cp -a build/site/. build/prev/
+      - name: Save copy
+        if: steps.crawl.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/prev
+          key: mirror-prev-${{ github.run_id }}
+
+      # GitHub switches off scheduled workflows in a public repository after 60 days without
+      # repository activity. Whenever the last commit on the side branch "keepalive" is older
+      # than 25 days, push one empty commit to it so the repository counts as active.
+      # (No site content is committed.)
+      # Unverified: confirm after the first 60 days that the schedule is still running; the
+      # fallback is to press "Enable workflow" in the Actions tab, or to have the review app
+      # send the repository_dispatch call above.
+      - name: Keep-alive commit
+        if: github.event_name == 'schedule' && steps.crawl.outcome == 'success'
+        run: |
+          git fetch origin keepalive || true
+          last=$(git log -1 --format=%ct origin/keepalive 2>/dev/null || echo 0)
+          now=$(date +%s)
+          if [ $((now - last)) -gt $((25 * 86400)) ]; then
+            git config user.name "mirror-sync"
+            git config user.email "mirror-sync@users.noreply.github.com"
+            git checkout -B keepalive "origin/keepalive" 2>/dev/null || git checkout -B keepalive
+            git commit --allow-empty -m "keep-alive $(date -u +%Y-%m-%d)"
+            git push origin keepalive
+          fi
